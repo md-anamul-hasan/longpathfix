@@ -2,7 +2,7 @@
 
 All notable changes to LongPathFix are documented in this file. Versioning follows [Semantic Versioning](https://semver.org/); the canonical product version lives in `Cargo.toml`.
 
-## [2.1.2] - Unreleased
+## [2.1.2] - 2026-12-27
 
 ### Fixed
 - **No rename without an undo record.** Each rename is now recorded before it is made. If the record cannot be saved (disk full, file locked), the batch stops and says so; earlier versions went on and reported success. If History cannot be updated after an undo, that is reported too.
