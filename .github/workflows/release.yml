@@ -6,33 +6,41 @@ on:
       - "v*"
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  build-and-release:
+  build:
     name: Build & Package Windows x64 Release
     runs-on: windows-latest
+    permissions:
+      contents: read
+      actions: read # SignPath reads the uploaded artifacts
+    env:
+      # Set SIGNPATH_ORGANIZATION_ID repo variable and SIGNPATH_API_TOKEN secret once SignPath approves the project.
+      SIGN: ${{ vars.SIGNPATH_ORGANIZATION_ID != '' }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - name: Verify tag matches Cargo.toml version
+      - name: Verify tag matches Cargo.toml version and release notes exist
         shell: pwsh
         run: |
           $tag = "${{ github.ref_name }}".TrimStart('v')
           $toml = Get-Content Cargo.toml -Raw
           if ($toml -match '(?m)^version\s*=\s*"([^"]+)"') { $ver = $Matches[1] } else { throw "Missing version" }
           if ($tag -ne $ver) { throw "Tag v$tag does not match Cargo.toml version $ver" }
+          if (-not (Test-Path "docs/release-notes-$ver.md")) { throw "Missing docs/release-notes-$ver.md - write the release notes before tagging" }
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
+          toolchain: stable
           components: clippy, rustfmt
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "22"
           cache: npm
@@ -47,16 +55,107 @@ jobs:
       - name: Run release-gate tests
         run: cargo test --workspace --all-targets --locked
 
+      - name: Build release binary
+        run: cargo build --release -p longpathfix --locked
+
+      # ---- sign LongPathFix.exe before packaging installer & portable archive
+      - name: Collect binary to sign
+        if: env.SIGN == 'true'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist/unsigned | Out-Null
+          Copy-Item target/release/longpathfix.exe dist/unsigned/LongPathFix.exe
+      - name: Upload binary
+        if: env.SIGN == 'true'
+        id: upload-binaries
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: binaries-unsigned
+          path: dist/unsigned/*
+      - name: Sign binary
+        if: env.SIGN == 'true'
+        uses: signpath/github-action-submit-signing-request@ced31329c0317e779dad2eec2a7c3bb46ea1343e # v1.3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: longpathfix
+          signing-policy-slug: release-signing
+          artifact-configuration-slug: binaries
+          github-artifact-id: ${{ steps.upload-binaries.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: dist/signed
+      - name: Replace with signed binary
+        if: env.SIGN == 'true'
+        shell: pwsh
+        run: Copy-Item dist/signed/LongPathFix.exe target/release/longpathfix.exe -Force
+
       - name: Package Windows installer & portable zip
         shell: pwsh
         run: |
-          .\scripts\package-release.ps1 -SkipFrontendBuild
+          .\scripts\package-release.ps1 -SkipFrontendBuild -SkipCargoBuild
 
-      - name: Upload release assets to GitHub Release
-        uses: softprops/action-gh-release@v2
+      # ---- sign the installer
+      - name: Upload installer
+        if: env.SIGN == 'true'
+        id: upload-installer
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          files: |
-            dist/release/LongPathFix-Setup-*.exe
-            dist/release/LongPathFix-*-win64-portable.zip
-            dist/release/SHA256SUMS.txt
-          generate_release_notes: true
+          name: installer-unsigned
+          path: dist/release/LongPathFix-Setup-*.exe
+      - name: Sign installer
+        if: env.SIGN == 'true'
+        uses: signpath/github-action-submit-signing-request@ced31329c0317e779dad2eec2a7c3bb46ea1343e # v1.3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: longpathfix
+          signing-policy-slug: release-signing
+          artifact-configuration-slug: installer
+          github-artifact-id: ${{ steps.upload-installer.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: dist/signed-installer
+      - name: Replace with signed installer and update checksums
+        if: env.SIGN == 'true'
+        shell: pwsh
+        run: |
+          Copy-Item dist/signed-installer/LongPathFix-Setup-*.exe dist/release -Force
+          $sums = Get-ChildItem dist/release -File | Where-Object Name -ne 'SHA256SUMS.txt' | Sort-Object Name | ForEach-Object { "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()) *$($_.Name)" }
+          [IO.File]::WriteAllLines("$PWD/dist/release/SHA256SUMS.txt", $sums, [Text.UTF8Encoding]::new($false))
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release
+          path: dist/release/*
+
+  # The only job that can write to the repository: it runs no build tools
+  publish:
+    needs: build
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release
+          path: dist/release
+      - name: Publish GitHub release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $v = $tag.TrimStart('v')
+          $notes = "docs/release-notes-$v.md"
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag dist/release/* --clobber
+            if ($LASTEXITCODE -ne 0) { throw "gh release upload failed" }
+            gh release edit $tag --title "LongPathFix $v" --notes-file $notes
+            if ($LASTEXITCODE -ne 0) { throw "gh release edit failed" }
+          } else {
+            gh release create $tag dist/release/* --title "LongPathFix $v" --notes-file $notes
+            if ($LASTEXITCODE -ne 0) { throw "gh release create failed" }
+          }
