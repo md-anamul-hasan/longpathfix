@@ -12,7 +12,7 @@ LongPathFix finds the file and folder names that cause backup, ZIP, cloud-sync, 
    - **Custom (`40`–`1000`):** Exact custom UTF-16 length threshold.
 3. Optional: check or uncheck individual rule toggles (`Long paths`, `Long names`, `Trailing dot/space`, `Leading space`, `Reserved names`, `Illegal chars`, `Case clashes`, `Invalid Unicode`) or allow clearing `Read-only` attributes during repairs.
 
-> Note: LongPathFix warns before scanning drive roots (such as `C:\`) or protected system locations (`C:\Windows`, `C:\Program Files`, `C:\ProgramData`) so you do not break installed software.
+> Note: LongPathFix warns before scanning drive roots (such as `C:\`) or protected system locations (`C:\Windows`, `C:\Program Files`, `C:\ProgramData`) so you do not break installed software. It never renames anything inside `C:\Windows` or `C:\Program Files`, and asks you to confirm before it renames elsewhere on a whole drive or in `C:\ProgramData`.
 
 ## 2. What LongPathFix detects and how names are planned
 
@@ -48,7 +48,7 @@ If a directory hierarchy is so deeply nested that trimming every segment down to
 
 ## 5. History & Undo
 
-Every applied repair batch is saved step-by-step under `%APPDATA%\LongPathFix\history\<batch-id>.json` (100% compatible with LongPathFix 1.x history files) and logged in `rename-log.csv`.
+Every applied repair batch is saved step-by-step under `%APPDATA%\LongPathFix\history\<batch-id>.json` (100% compatible with LongPathFix 1.x history files) and logged in `rename-log.csv`. Each rename is recorded before it is made. If the record cannot be saved, for example because the disk is full, the batch stops there and says so.
 
 - Open **History** to inspect past repair batches and per-item outcomes.
 - Click **Undo Batch** to restore original names in reverse order (parent folders first, then children). Items moved or renamed externally since the batch ran are safely skipped and reported.

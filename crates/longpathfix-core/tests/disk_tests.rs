@@ -10,7 +10,7 @@ use longpathfix_core::scanner::scan;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::OpenOptions;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 static TEST_COUNTER: AtomicUsize = AtomicUsize::new(1);
 
@@ -315,4 +315,82 @@ fn unicode_and_emoji_filenames_scan_and_rename_safely() {
     let snap = fx.snapshot();
     assert_eq!(snap["Café résumé"], b"fr");
     assert_eq!(snap["日本語フォルダ\\テスト😀"], b"jp");
+}
+
+#[test]
+fn batch_stops_when_the_undo_record_cannot_be_saved() {
+    let fx = TempFixture::new("undo-log-fail");
+    for n in 1..=5 {
+        fx.make(&format!("f{n}."), "x");
+    }
+    let nodes = scan(&fx.root_str()).unwrap();
+    let plan = Planner::build(&fx.root_str(), &nodes, CLASSIC_LIMIT, FixKinds::ALL);
+    let renamer = Renamer::new(Some(fx.hist.clone())).unwrap();
+    let cancel = AtomicBool::new(false);
+    let hist = fx.hist.clone();
+    let (batch, outcomes) = renamer
+        .apply_with_progress(&fx.root_str(), &plan.ops, false, &cancel, |p| {
+            if p.completed == 1 {
+                // The history folder disappears after the first rename
+                std::fs::remove_dir_all(&hist).unwrap();
+                std::fs::write(&hist, b"in the way").unwrap();
+            }
+        })
+        .unwrap();
+
+    assert_eq!(outcomes.iter().filter(|o| o.ok).count(), 1, "{outcomes:?}");
+    let first = outcomes.iter().find(|o| o.ok).unwrap();
+    assert!(first.message.contains("not in History"), "{first:?}");
+    let last = outcomes.last().unwrap();
+    assert!(last.message.contains("undo record"), "{last:?}");
+    assert_eq!(batch.unwrap().done.len(), 1);
+    let left = scan(&fx.root_str()).unwrap();
+    assert_eq!(left.iter().filter(|n| n.rel.ends_with('.')).count(), 4);
+}
+
+#[test]
+fn undo_says_when_history_cannot_be_updated() {
+    let fx = TempFixture::new("undo-save-fail");
+    fx.make("trail.", "x");
+    let nodes = scan(&fx.root_str()).unwrap();
+    let plan = Planner::build(&fx.root_str(), &nodes, CLASSIC_LIMIT, FixKinds::ALL);
+    let renamer = Renamer::new(Some(fx.hist.clone())).unwrap();
+    let mut batch = renamer.apply(&fx.root_str(), &plan.ops).unwrap().0.unwrap();
+    std::fs::remove_dir_all(&fx.hist).unwrap();
+    std::fs::write(&fx.hist, b"in the way").unwrap();
+
+    let outcomes = renamer.undo(&mut batch);
+    assert!(outcomes.iter().any(|o| o.ok));
+    assert!(
+        outcomes
+            .iter()
+            .any(|o| !o.ok && o.message.contains("History")),
+        "{outcomes:?}"
+    );
+}
+
+#[test]
+fn items_of_windows_and_installed_programs_are_never_renamed() {
+    let fx = TempFixture::new("system");
+    let renamer = Renamer::new(Some(fx.hist.clone())).unwrap();
+    let op = |rel: &str, old: &str| RenameOp {
+        rel: rel.into(),
+        old_name: old.into(),
+        new_name: "lpf-test-new".into(),
+        issues: Issue::TRAILING_DOT_OR_SPACE,
+        is_directory: false,
+    };
+    // None of these exist, so nothing can change even if the check is missing
+    for (root, item) in [
+        (r"C:\Windows", op("lpf-none.", "lpf-none.")),
+        (r"C:\", op(r"Program Files\lpf-none.", "lpf-none.")),
+    ] {
+        let ops = [item];
+        let report = renamer.dry_run(root, &ops).unwrap();
+        assert_eq!(report.items[0].status, DryRunStatus::InvalidBoundary);
+        assert!(report.warning.is_some());
+        let (batch, outcomes) = renamer.apply(root, &ops).unwrap();
+        assert!(batch.is_none());
+        assert!(outcomes[0].message.contains("Windows"), "{outcomes:?}");
+    }
 }

@@ -28,7 +28,7 @@ pub struct AppConfig {
     pub custom_limit: usize,
     #[serde(default = "default_fix_kinds")]
     pub default_fix_kinds: FixKinds,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub clear_readonly_when_authorized: bool,
     #[serde(default)]
     pub recent_roots: Vec<String>,
@@ -46,10 +46,6 @@ const fn default_fix_kinds() -> FixKinds {
     FixKinds::ALL
 }
 
-const fn default_true() -> bool {
-    true
-}
-
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
@@ -57,7 +53,7 @@ impl Default for AppConfig {
             default_limit: default_limit(),
             custom_limit: default_custom_limit(),
             default_fix_kinds: FixKinds::ALL,
-            clear_readonly_when_authorized: true,
+            clear_readonly_when_authorized: false,
             recent_roots: Vec::new(),
         }
     }

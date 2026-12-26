@@ -15,6 +15,7 @@ All persistent state stays strictly inside your local Windows user profile under
 
 - `settings.json` — your theme preference, path limit, rule toggles, and recent folder paths.
 - `history\*.json` — step-by-step rename batch records enabling Undo.
+- `history\*.journal` — the same records while a batch is running, or after a crash.
 - `rename-log.csv` — local append-only audit log of renames and undos.
 - `logs\longpathfix.log` and `error.log` — rotated diagnostic logs (auto-rotated at 2 MB).
 

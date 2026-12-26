@@ -238,6 +238,7 @@ export interface DryRunItem {
 }
 
 export interface DryRunReport {
+  warning: string | null;
   items: DryRunItem[];
   readyCount: number;
   readonlyCount: number;
@@ -280,6 +281,7 @@ export interface RenameBatch {
 
 export interface RepairCompleteDto {
   batch: RenameBatch | null;
+  undoSaved: boolean;
   outcomes: RenameOutcome[];
   succeeded: number;
   failed: number;

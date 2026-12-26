@@ -115,6 +115,7 @@ pub struct PathAnalysisDto {
 #[serde(rename_all = "camelCase")]
 pub struct RepairCompleteDto {
     pub batch: Option<RenameBatch>,
+    pub undo_saved: bool,
     pub outcomes: Vec<RenameOutcome>,
     pub succeeded: usize,
     pub failed: usize,
@@ -643,7 +644,7 @@ fn select_ops(plan: &Plan, selected_rels: Option<Vec<String>>) -> Vec<RenameOp> 
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn preview_repair(
     state: State<'_, AppState>,
     selected_rels: Option<Vec<String>>,
@@ -665,6 +666,7 @@ pub fn execute_repair(
     state: State<'_, AppState>,
     selected_rels: Option<Vec<String>>,
     clear_readonly: bool,
+    warning_confirmed: bool,
 ) -> Result<()> {
     let (root_plain, limit, kinds, ops) = {
         let guard = state
@@ -674,6 +676,11 @@ pub fn execute_repair(
         let Some(sess) = guard.as_ref() else {
             return Err(Error::NotFound("Scan a folder first.".into()));
         };
+        if !warning_confirmed && protected_path_warning(&sess.root.plain).is_some() {
+            return Err(Error::InvalidInput(
+                "Confirm the warning about this folder first.".into(),
+            ));
+        }
         let ops = select_ops(&sess.plan, selected_rels);
         if ops.is_empty() {
             return Err(Error::InvalidInput(
@@ -734,6 +741,9 @@ pub fn execute_repair(
                 let _ = app_for_thread.emit(
                     "repair-complete",
                     &RepairCompleteDto {
+                        undo_saved: batch
+                            .as_ref()
+                            .is_some_and(|b| app_state.renamer.is_recorded(b)),
                         batch,
                         outcomes,
                         succeeded,
@@ -775,7 +785,7 @@ pub fn get_history_batch_detail(state: State<'_, AppState>, id: String) -> Resul
     state.history_store.get_batch(&id)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn undo_batch(
     state: State<'_, AppState>,
     id: String,
