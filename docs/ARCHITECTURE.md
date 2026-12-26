@@ -61,7 +61,7 @@ config / logging / export
 2. `execute_repair(selected_rels, clear_readonly)` spawns a worker thread calling `Renamer::apply_with_progress`:
    - Re-verifies every rename via `security::verify_rename_pair` right before touching disk.
    - Optionally clears `FILE_ATTRIBUTE_READONLY` (restoring it on failure/completion as appropriate when `clear_readonly` is enabled).
-   - Executes `MoveFileExW(from_ext, to_ext, 0)` (refusing to overwrite), verifies the renamed item exists on disk afterward, appends to `rename-log.csv`, and updates `%APPDATA%\LongPathFix\history\<id>.json` **after each rename** so cancellation or power loss never loses the undo record.
+   - Executes `MoveFileExW(from_ext, to_ext, 0)` (refusing to overwrite), verifies the renamed item exists on disk afterward, appends to `rename-log.csv`, and adds one line to `%APPDATA%\LongPathFix\history\<id>.journal` **before each rename** (a rename whose record cannot be saved is not made and stops the batch; `<id>.json` is written at the end and replaces the journal) so cancellation or power loss never loses the undo record.
    - Emits `repair-progress` and `repair-complete`, then re-scans cleanly to resynchronize UI state.
 3. `undo_batch(id, clear_readonly)` validates `id` strictly via `validate_batch_id`, loads the batch JSON (preserving 1.x PascalCase compatibility), and restores names in reverse order (`Parent` folders first so children remain reachable).
 
@@ -84,6 +84,7 @@ config / logging / export
 | --- | --- | --- |
 | `settings.json` | UTF-8 JSON (atomic write) | Theme, default limit (`40`–`1000`), rule bitflags, read-only behavior, up to `8` recent folders |
 | `history\<id>.json` | UTF-8 JSON (1.x PascalCase schema) | Applied rename batch records & `Undone` state |
+| `history\<id>.journal` | One JSON line per rename | Exists while a batch runs, or after a crash; merged when the batch is read |
 | `rename-log.csv` | UTF-8 append-only CSV | Persistent chronological audit trail of renames and undos |
 | `logs\longpathfix.log` | JSON Lines (2 MB rotation) | Structured diagnostic telemetry (`info`, `warn`, `error`) local to machine |
 | `error.log` | Plain text | Human-readable fallback log compatible with v1.x support troubleshooting |

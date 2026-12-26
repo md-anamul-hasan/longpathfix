@@ -2,6 +2,24 @@
 
 All notable changes to LongPathFix are documented in this file. Versioning follows [Semantic Versioning](https://semver.org/); the canonical product version lives in `Cargo.toml`.
 
+## [2.1.2] - 2026-12-27
+
+### Fixed
+- **No rename without an undo record.** Each rename is now recorded before it is made. If the record cannot be saved (disk full, file locked), the batch stops and says so; earlier versions went on and reported success. If History cannot be updated after an undo, that is reported too.
+- After "Undo Batch Now", items that could not be restored are reported instead of a plain success message.
+- Undo runs in the background and no longer freezes the window. Large batches no longer rewrite the whole undo file after every rename.
+
+### Changed
+- **Items inside Windows and Program Files are never renamed**, also when a whole drive was scanned. For a whole drive or `ProgramData`, the last dialog repeats the warning and asks for a confirmation.
+- "Clear Read-only attribute" is off by default. Settings saved by an earlier version keep their value.
+
+### Security
+- Updated `serde_json` (1.0.157), `url` (2.5.9) and `cookie` (0.18.4) to patched releases.
+
+### Build
+- Actions are pinned to commits, and publishing runs in its own job, the only one with write access. The release job checks the release notes first and signs through SignPath once that is set up.
+- `cargo audit` and `cargo deny` run as separate CI steps, so a failed audit is no longer hidden.
+
 ## [2.1.1] - 2026-11-19
 
 ### Changed

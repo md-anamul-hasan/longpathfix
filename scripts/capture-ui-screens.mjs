@@ -282,7 +282,7 @@ function buildMockInitScript() {
             return null;
           case "get_bootstrap":
             return {
-              version: "2.1.1",
+              version: "2.1.2",
               config: state.config,
               policy: state.policy,
               volumes: state.volumes,
@@ -366,6 +366,7 @@ function buildMockInitScript() {
             };
           case "preview_repair":
             return {
+              warning: null,
               items: state.findings.map((f) => ({
                 rel: f.node.rel,
                 oldName: f.node.rel.split("\\").pop(),

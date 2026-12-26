@@ -3,12 +3,14 @@
 //! Only names change: nothing is moved between directories, deleted, or rewritten.
 //! Every rename passes boundary/reparse checks, checks for destination collisions, executes via
 //! Win32 `MoveFileExW(..., 0)`, verifies the target exists afterward, and saves the batch log
-//! step-by-step so a crash or mid-batch cancellation leaves an accurate undo record.
+//! step-by-step (each rename is recorded before it is made) so a crash or mid-batch cancellation leaves an accurate undo record.
 
 use crate::filesystem;
 use crate::path::{self, to_extended};
 use crate::planner::RenameOp;
-use crate::security::{validate_scan_root, verify_rename_pair};
+use crate::security::{
+    protected_path_warning, system_location, validate_scan_root, verify_rename_pair,
+};
 use crate::storage::{DoneRename, HistoryStore, RenameBatch};
 use crate::windows::LocalTimestamp;
 use crate::{AppPaths, Error, Result};
@@ -42,6 +44,8 @@ pub struct DryRunItem {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DryRunReport {
+    /// Set when the folder holds a whole drive or a system location; the user must confirm it.
+    pub warning: Option<String>,
     pub items: Vec<DryRunItem>,
     pub ready_count: usize,
     pub readonly_count: usize,
@@ -101,6 +105,7 @@ impl Renamer {
         let root = validate_scan_root(root_input)?;
         let ordered = order_deepest_first(ops);
 
+        let real_root = real_path(&root);
         let mut items = Vec::with_capacity(ordered.len());
         let mut ready_count = 0usize;
         let mut readonly_count = 0usize;
@@ -111,22 +116,23 @@ impl Renamer {
 
         for op in ordered {
             let dir_plain = root.join_plain(op.parent());
-            let (from_ext, to_ext) =
-                match verify_rename_pair(&root, &dir_plain, &op.old_name, &op.new_name) {
-                    Ok(pair) => pair,
-                    Err(e) => {
-                        blocked_count += 1;
-                        items.push(DryRunItem {
-                            rel: op.rel.clone(),
-                            old_name: op.old_name.clone(),
-                            new_name: op.new_name.clone(),
-                            is_directory: op.is_directory,
-                            status: DryRunStatus::InvalidBoundary,
-                            message: e.to_string(),
-                        });
-                        continue;
-                    }
-                };
+            let (from_ext, to_ext) = match refuse_system_item(&real_root, op)
+                .and_then(|()| verify_rename_pair(&root, &dir_plain, &op.old_name, &op.new_name))
+            {
+                Ok(pair) => pair,
+                Err(e) => {
+                    blocked_count += 1;
+                    items.push(DryRunItem {
+                        rel: op.rel.clone(),
+                        old_name: op.old_name.clone(),
+                        new_name: op.new_name.clone(),
+                        is_directory: op.is_directory,
+                        status: DryRunStatus::InvalidBoundary,
+                        message: e.to_string(),
+                    });
+                    continue;
+                }
+            };
 
             let src_meta = filesystem::metadata_extended(&from_ext);
             let exists_matching_kind = src_meta
@@ -197,6 +203,7 @@ impl Renamer {
         }
 
         Ok(DryRunReport {
+            warning: protected_path_warning(&root.plain),
             items,
             ready_count,
             readonly_count,
@@ -245,7 +252,9 @@ impl Renamer {
         std::fs::create_dir_all(self.store.history_dir())
             .map_err(|e| Error::io("Could not create history directory", e))?;
         self.store.save_batch(&batch)?;
+        self.store.start_journal(&batch.id)?;
 
+        let real_root = real_path(&root);
         let mut outcomes = Vec::with_capacity(total);
         let mut succeeded = 0usize;
         let mut failed = 0usize;
@@ -266,20 +275,21 @@ impl Renamer {
                 current_path: display_from.clone(),
             });
 
-            let (from_ext, to_ext) =
-                match verify_rename_pair(&root, &dir_plain, &op.old_name, &op.new_name) {
-                    Ok(pair) => pair,
-                    Err(e) => {
-                        failed += 1;
-                        outcomes.push(RenameOutcome {
-                            path: display_from,
-                            ok: false,
-                            message: e.to_string(),
-                            skipped: true,
-                        });
-                        continue;
-                    }
-                };
+            let (from_ext, to_ext) = match refuse_system_item(&real_root, op)
+                .and_then(|()| verify_rename_pair(&root, &dir_plain, &op.old_name, &op.new_name))
+            {
+                Ok(pair) => pair,
+                Err(e) => {
+                    failed += 1;
+                    outcomes.push(RenameOutcome {
+                        path: display_from,
+                        ok: false,
+                        message: e.to_string(),
+                        skipped: true,
+                    });
+                    continue;
+                }
+            };
 
             let Some(src_meta) = filesystem::metadata_extended(&from_ext) else {
                 failed += 1;
@@ -328,8 +338,27 @@ impl Renamer {
                 continue;
             }
 
+            // Recorded before the rename, so nothing is ever renamed without an undo record
+            let record = DoneRename {
+                dir: dir_plain.trim_end_matches('\\').to_string(),
+                old_name: op.old_name.clone(),
+                new_name: op.new_name.clone(),
+                is_directory: op.is_directory,
+            };
+            if let Err(e) = self.store.record_rename(&batch.id, &record) {
+                failed += 1;
+                outcomes.push(RenameOutcome {
+                    path: display_from,
+                    ok: false,
+                    message: format!("Not renamed: the undo record could not be saved, so the batch was stopped here ({e})"),
+                    skipped: false,
+                });
+                break;
+            }
+
             if was_ro && clear_readonly {
                 if let Err(e) = filesystem::set_readonly(&from_ext, false) {
+                    let _ = self.store.cancel_last_record(&batch.id);
                     failed += 1;
                     outcomes.push(RenameOutcome {
                         path: display_from,
@@ -346,13 +375,7 @@ impl Renamer {
                     if was_ro {
                         let _ = filesystem::set_readonly(&to_ext, true);
                     }
-                    batch.done.push(DoneRename {
-                        dir: dir_plain.trim_end_matches('\\').to_string(),
-                        old_name: op.old_name.clone(),
-                        new_name: op.new_name.clone(),
-                        is_directory: op.is_directory,
-                    });
-                    let _ = self.store.save_batch(&batch);
+                    batch.done.push(record);
                     succeeded += 1;
                     outcomes.push(RenameOutcome {
                         path: display_from,
@@ -364,6 +387,11 @@ impl Renamer {
                 Err(e) => {
                     if was_ro {
                         let _ = filesystem::set_readonly(&from_ext, true);
+                    }
+                    if filesystem::metadata_extended(&from_ext).is_some() {
+                        let _ = self.store.cancel_last_record(&batch.id);
+                    } else {
+                        batch.done.push(record);
                     }
                     failed += 1;
                     outcomes.push(RenameOutcome {
@@ -389,8 +417,24 @@ impl Renamer {
             return Ok((None, outcomes));
         }
 
+        // If this save fails, the journal still holds the batch; only losing both loses the undo
+        let _ = self.store.save_batch(&batch);
+        if !self.is_recorded(&batch) {
+            for o in outcomes.iter_mut().filter(|o| o.ok) {
+                o.message
+                    .push_str(", but this is not in History and can only be undone by hand");
+            }
+        }
+
         self.store.append_csv_log(&batch, ts);
         Ok((Some(batch), outcomes))
+    }
+
+    /// Whether History holds every rename of `batch`, so that it can be undone.
+    pub fn is_recorded(&self, batch: &RenameBatch) -> bool {
+        self.store
+            .get_batch(&batch.id)
+            .is_ok_and(|saved| saved.done == batch.done)
     }
 
     pub fn undo(&self, batch: &mut RenameBatch) -> Vec<RenameOutcome> {
@@ -537,8 +581,32 @@ impl Renamer {
         batch.undone = !cancel.load(Ordering::Relaxed)
             && outcomes.len() == total
             && outcomes.iter().all(|o| o.ok);
-        let _ = self.store.save_batch(batch);
+        if let Err(e) = self.store.save_batch(batch) {
+            outcomes.push(RenameOutcome {
+                path: root.plain.clone(),
+                ok: false,
+                message: format!("History could not be updated, so this batch may still be shown as not undone ({e})"),
+                skipped: false,
+            });
+        }
         Ok(outcomes)
+    }
+}
+
+/// The root as Windows resolves it, so that a short name or a link cannot hide a system folder.
+fn real_path(root: &path::Root) -> String {
+    std::fs::canonicalize(&root.extended)
+        .ok()
+        .and_then(|p| p.to_str().map(path::to_plain))
+        .unwrap_or_else(|| root.plain.clone())
+}
+
+fn refuse_system_item(real_root: &str, op: &RenameOp) -> Result<()> {
+    match system_location(&join_display(real_root, &op.rel)) {
+        Some(p) => Err(Error::InvalidInput(format!(
+            "Not renamed: it belongs to Windows or an installed program ({p})"
+        ))),
+        None => Ok(()),
     }
 }
 

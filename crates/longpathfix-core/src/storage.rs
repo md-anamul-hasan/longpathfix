@@ -70,6 +70,9 @@ pub fn validate_batch_id(id: &str) -> Result<()> {
     Ok(())
 }
 
+const JOURNAL_EXTENSION: &str = "journal";
+const JOURNAL_CANCEL: &str = "cancel";
+
 /// Stores and loads rename batches and the CSV audit log.
 #[derive(Debug, Clone)]
 pub struct HistoryStore {
@@ -110,10 +113,61 @@ impl HistoryStore {
         Ok(self.history_dir.join(format!("{id}.json")))
     }
 
+    /// Saves the whole batch. It then replaces the journal, which is removed.
     pub fn save_batch(&self, batch: &RenameBatch) -> Result<()> {
         let path = self.batch_path(&batch.id)?;
         let json = serde_json::to_vec_pretty(batch)?;
-        atomic_write(&path, &json)
+        atomic_write(&path, &json)?;
+        let _ = std::fs::remove_file(path.with_extension(JOURNAL_EXTENSION));
+        Ok(())
+    }
+
+    /// Creates the empty journal that [`Self::record_rename`] appends to while a batch runs.
+    pub fn start_journal(&self, id: &str) -> Result<()> {
+        let path = self.batch_path(id)?.with_extension(JOURNAL_EXTENSION);
+        std::fs::File::create(&path)
+            .map(drop)
+            .map_err(|e| Error::io("Could not create the undo record", e))
+    }
+
+    /// Records one rename before it is made, as one flushed line. Fails if the journal is gone.
+    pub fn record_rename(&self, id: &str, rename: &DoneRename) -> Result<()> {
+        self.append_journal(id, &serde_json::to_string(rename)?)
+    }
+
+    /// Takes back the last recorded rename because it was not made after all.
+    pub fn cancel_last_record(&self, id: &str) -> Result<()> {
+        self.append_journal(id, JOURNAL_CANCEL)
+    }
+
+    fn append_journal(&self, id: &str, line: &str) -> Result<()> {
+        let path = self.batch_path(id)?.with_extension(JOURNAL_EXTENSION);
+        let write = || {
+            let mut f = OpenOptions::new().append(true).open(&path)?;
+            f.write_all(format!("{line}\n").as_bytes())?;
+            f.sync_data()
+        };
+        write().map_err(|e| Error::io("Could not write the undo record", e))
+    }
+
+    /// Adds the renames of a batch that never got its final save (crash, power loss, full disk).
+    fn merge_journal(&self, batch: &mut RenameBatch) {
+        if !batch.done.is_empty() || batch.undone {
+            return;
+        }
+        let Ok(path) = self.batch_path(&batch.id) else {
+            return;
+        };
+        let Ok(raw) = std::fs::read(path.with_extension(JOURNAL_EXTENSION)) else {
+            return;
+        };
+        for line in raw.split(|b| *b == b'\n') {
+            if line == JOURNAL_CANCEL.as_bytes() {
+                batch.done.pop();
+            } else if let Ok(d) = serde_json::from_slice(line) {
+                batch.done.push(d);
+            }
+        }
     }
 
     pub fn delete_batch(&self, id: &str) -> Result<()> {
@@ -124,12 +178,15 @@ impl HistoryStore {
             )));
         }
         std::fs::remove_file(&path)
-            .map_err(|e| Error::io(format!("Could not remove history batch {id}"), e))
+            .map_err(|e| Error::io(format!("Could not remove history batch {id}"), e))?;
+        let _ = std::fs::remove_file(path.with_extension(JOURNAL_EXTENSION));
+        Ok(())
     }
 
     pub fn delete_batch_quiet(&self, id: &str) {
         if let Ok(path) = self.batch_path(id) {
-            let _ = std::fs::remove_file(path);
+            let _ = std::fs::remove_file(&path);
+            let _ = std::fs::remove_file(path.with_extension(JOURNAL_EXTENSION));
         }
     }
 
@@ -137,7 +194,8 @@ impl HistoryStore {
         let path = self.batch_path(id)?;
         let raw = std::fs::read(&path)
             .map_err(|e| Error::io(format!("Could not read history batch {id}"), e))?;
-        let batch: RenameBatch = serde_json::from_slice(&raw)?;
+        let mut batch: RenameBatch = serde_json::from_slice(&raw)?;
+        self.merge_journal(&mut batch);
         Ok(batch)
     }
 
@@ -161,7 +219,8 @@ impl HistoryStore {
         let mut batches = Vec::new();
         for f in files {
             if let Ok(bytes) = std::fs::read(&f) {
-                if let Ok(b) = serde_json::from_slice::<RenameBatch>(&bytes) {
+                if let Ok(mut b) = serde_json::from_slice::<RenameBatch>(&bytes) {
+                    self.merge_journal(&mut b);
                     batches.push(b);
                 }
             }
@@ -252,6 +311,49 @@ mod tests {
         assert_eq!(batches[0].id, "20261022-213500-123");
         assert_eq!(batches[0].display_time(), "2026-10-22 21:35");
         assert_eq!(batches[0].done[0].new_name, "CON_.txt");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_interrupted_batch_is_read_from_its_journal() {
+        let dir = std::env::temp_dir().join(format!(
+            "lpf-hist-journal-{}",
+            LocalTimestamp::now().batch_id()
+        ));
+        let store = HistoryStore::with_history_dir(&dir);
+        let rename = |n: &str| DoneRename {
+            dir: r"C:\data".into(),
+            old_name: format!("{n}."),
+            new_name: n.into(),
+            is_directory: false,
+        };
+        let mut batch = RenameBatch {
+            id: "20261226-120000-001".into(),
+            time: "2026-12-26T12:00:00".into(),
+            root: r"C:\data".into(),
+            done: Vec::new(),
+            undone: false,
+        };
+        assert!(store.record_rename(&batch.id, &rename("a")).is_err());
+        store.save_batch(&batch).unwrap();
+        store.start_journal(&batch.id).unwrap();
+        store.record_rename(&batch.id, &rename("a")).unwrap();
+        store.record_rename(&batch.id, &rename("b")).unwrap();
+        store.cancel_last_record(&batch.id).unwrap();
+        store.record_rename(&batch.id, &rename("c")).unwrap();
+        // A line cut off by a crash is ignored
+        let journal = dir.join("20261226-120000-001.journal");
+        let mut raw = std::fs::read(&journal).unwrap();
+        raw.extend_from_slice(b"{\"Dir\":\"C:");
+        std::fs::write(&journal, raw).unwrap();
+
+        batch.done = vec![rename("a"), rename("c")];
+        assert_eq!(store.get_batch(&batch.id).unwrap(), batch);
+        assert_eq!(store.list_batches(), vec![batch.clone()]);
+
+        store.save_batch(&batch).unwrap();
+        assert!(!journal.exists());
+        assert_eq!(store.get_batch(&batch.id).unwrap(), batch);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

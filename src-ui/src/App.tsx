@@ -18,6 +18,7 @@ import type {
   LongPathPolicy,
   NavTab,
   PlanSummaryDto,
+  RenameOutcome,
   RepairCompleteDto,
   ScanProgress,
   SortBy,
@@ -306,7 +307,10 @@ export function App() {
     setRepairModalOpen(true);
   }
 
-  async function handleExecuteRepair(clearReadonly: boolean) {
+  async function handleExecuteRepair(
+    clearReadonly: boolean,
+    warningConfirmed: boolean
+  ) {
     setRepairRunning(true);
     setRepairError(null);
     setRepairProgress(null);
@@ -314,6 +318,7 @@ export function App() {
       await invoke("execute_repair", {
         selectedRels: repairTargets,
         clearReadonly,
+        warningConfirmed,
       });
     } catch (e) {
       setRepairRunning(false);
@@ -323,11 +328,18 @@ export function App() {
 
   async function handleUndoFromModal(batchId: string, clearReadonly: boolean) {
     try {
-      await invoke("undo_batch", { id: batchId, clearReadonly });
+      const outcomes = await invoke<RenameOutcome[]>("undo_batch", {
+        id: batchId,
+        clearReadonly,
+      });
+      const failed = outcomes.filter((o) => !o.ok).length;
       setRepairModalOpen(false);
       setBanner({
-        tone: "ok",
-        text: `Batch ${batchId} restored. Re-scan to inspect current disk state.`,
+        tone: failed === 0 ? "ok" : "warn",
+        text:
+          failed === 0
+            ? `Batch ${batchId} restored. Re-scan to inspect current disk state.`
+            : `Batch ${batchId}: ${outcomes.length - failed} restored, ${failed} failed. First problem: ${outcomes.find((o) => !o.ok)?.message}`,
       });
       void refreshBootstrap();
       if (rootInput.trim()) {
@@ -451,7 +463,7 @@ export function App() {
           complete={repairComplete}
           error={repairError}
           running={repairRunning}
-          onExecute={(cr) => void handleExecuteRepair(cr)}
+          onExecute={(cr, ok) => void handleExecuteRepair(cr, ok)}
           onCancelRunning={() => void handleCancelOperation()}
           onUndoBatch={(id, cr) => void handleUndoFromModal(id, cr)}
           onClose={() => setRepairModalOpen(false)}

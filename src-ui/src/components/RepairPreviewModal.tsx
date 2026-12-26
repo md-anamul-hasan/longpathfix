@@ -17,7 +17,7 @@ interface RepairPreviewModalProps {
   complete: RepairCompleteDto | null;
   error: string | null;
   running: boolean;
-  onExecute: (clearReadonly: boolean) => void;
+  onExecute: (clearReadonly: boolean, warningConfirmed: boolean) => void;
   onCancelRunning: () => void;
   onUndoBatch: (batchId: string, clearReadonly: boolean) => void;
   onClose: () => void;
@@ -55,6 +55,7 @@ export function RepairPreviewModal({
   const [report, setReport] = useState<DryRunReport | null>(null);
   const [previewErr, setPreviewErr] = useState<string | null>(null);
   const [clearReadonly, setClearReadonly] = useState(defaultClearReadonly);
+  const [warningConfirmed, setWarningConfirmed] = useState(false);
   const [exportNote, setExportNote] = useState<string | null>(null);
   const panelRef = useRef<HTMLDivElement | null>(null);
 
@@ -192,6 +193,26 @@ export function RepairPreviewModal({
                 </div>
               </div>
 
+              {report.warning && (
+                <div className="banner warn">
+                  <div>
+                    <div>{report.warning}</div>
+                    {actionableCount > 0 && (
+                      <label className="check-pill" style={{ marginTop: 8 }}>
+                        <input
+                          type="checkbox"
+                          checked={warningConfirmed}
+                          onChange={(e) => setWarningConfirmed(e.target.checked)}
+                        />
+                        <span>
+                          I understand that renaming here can break programs
+                        </span>
+                      </label>
+                    )}
+                  </div>
+                </div>
+              )}
+
               <div className="gauge-metrics">
                 <div className="metric-pair">
                   <span className="metric-val ok tabular">{report.readyCount}</span>
@@ -306,9 +327,11 @@ export function RepairPreviewModal({
                     {complete.cancelled ? "Stopped mid-batch. " : ""}
                     {complete.succeeded} succeeded, {complete.failed} failed.
                   </strong>{" "}
-                  {complete.batch
-                    ? `Undo batch ${complete.batch.Id} saved.`
-                    : "No changes were written to disk."}
+                  {!complete.batch
+                    ? "No changes were written to disk."
+                    : complete.undoSaved
+                      ? `Undo batch ${complete.batch.Id} saved.`
+                      : "The undo record could not be saved, so these renames are not in History. Export the list below to undo them by hand."}
                 </div>
               </div>
 
@@ -361,8 +384,11 @@ export function RepairPreviewModal({
                 <button
                   type="button"
                   className="btn btn-primary"
-                  disabled={actionableCount === 0}
-                  onClick={() => onExecute(clearReadonly)}
+                  disabled={
+                    actionableCount === 0 ||
+                    (report?.warning != null && !warningConfirmed)
+                  }
+                  onClick={() => onExecute(clearReadonly, warningConfirmed)}
                 >
                   Apply {actionableCount} Safe Renames
                 </button>
@@ -396,7 +422,7 @@ export function RepairPreviewModal({
                 Export CSV
               </button>
               <div className="header-actions">
-                {complete.batch && !complete.batch.Undone && (
+                {complete.batch && complete.undoSaved && !complete.batch.Undone && (
                   <button
                     type="button"
                     className="btn"

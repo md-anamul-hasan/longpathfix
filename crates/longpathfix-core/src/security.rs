@@ -23,34 +23,66 @@ pub fn validate_scan_root(input: &str) -> Result<Root> {
     Ok(root)
 }
 
+/// Returns the Windows or program folder that `plain_path` is, or is in. Items there are never renamed.
+pub fn system_location(plain_path: &str) -> Option<String> {
+    protected_locations(
+        &[
+            r"C:\Windows",
+            r"C:\Program Files",
+            r"C:\Program Files (x86)",
+        ],
+        &[
+            "SystemRoot",
+            "ProgramFiles",
+            "ProgramFiles(x86)",
+            "ProgramW6432",
+        ],
+    )
+    .into_iter()
+    .find(|p| is_within(plain_path, p))
+}
+
+fn protected_locations(fixed: &[&str], vars: &[&str]) -> Vec<String> {
+    let mut found: Vec<String> = fixed.iter().map(|p| p.to_string()).collect();
+    for var in vars {
+        if let Ok(val) = std::env::var(var) {
+            if !val.is_empty() && !found.iter().any(|p| p.eq_ignore_ascii_case(&val)) {
+                found.push(val);
+            }
+        }
+    }
+    found
+}
+
 /// Returns a warning if `plain_root` is a drive root or an OS/application system directory.
 pub fn protected_path_warning(plain_root: &str) -> Option<String> {
     let trimmed = plain_root.trim_end_matches('\\');
     if trimmed.len() == 2 && trimmed.as_bytes()[1] == b':' {
         return Some(format!(
-            "Scanning the entire {trimmed}\\ drive includes Windows system and program folders. Consider picking a specific user or project folder instead."
+            "Scanning the entire {trimmed}\\ drive includes Windows system and program folders. Items inside Windows and Program Files are never renamed, but other programs may rely on names elsewhere on the drive. Consider picking a specific user or project folder instead."
         ));
     }
 
-    let mut protected = vec![
-        r"C:\Windows".to_string(),
-        r"C:\Program Files".to_string(),
-        r"C:\Program Files (x86)".to_string(),
-        r"C:\ProgramData".to_string(),
-    ];
-    for var in [
-        "SystemRoot",
-        "ProgramFiles",
-        "ProgramFiles(x86)",
-        "ProgramData",
-    ] {
-        if let Ok(val) = std::env::var(var) {
-            if !val.is_empty() && !protected.iter().any(|p| p.eq_ignore_ascii_case(&val)) {
-                protected.push(val);
-            }
-        }
+    if let Some(p) = system_location(plain_root) {
+        return Some(format!(
+            "This folder belongs to Windows or installed programs ({p}). You can scan it, but LongPathFix will not rename anything in it."
+        ));
     }
 
+    let protected = protected_locations(
+        &[
+            r"C:\Windows",
+            r"C:\Program Files",
+            r"C:\Program Files (x86)",
+            r"C:\ProgramData",
+        ],
+        &[
+            "SystemRoot",
+            "ProgramFiles",
+            "ProgramFiles(x86)",
+            "ProgramData",
+        ],
+    );
     for p in protected {
         if is_within(plain_root, &p) || is_within(&p, plain_root) {
             return Some(format!(
@@ -152,6 +184,20 @@ mod tests {
         assert!(protected_path_warning(r"C:\Windows\System32").is_some());
         assert!(protected_path_warning(r"C:\Program Files\App").is_some());
         assert!(protected_path_warning(r"C:\Users\alice\Documents").is_none());
+    }
+
+    #[test]
+    fn system_locations_cover_the_folder_itself_and_its_contents() {
+        for p in [
+            r"C:\Windows",
+            r"c:\windows\System32\x.dll",
+            r"C:\Program Files (x86)\App\a.txt",
+        ] {
+            assert!(system_location(p).is_some(), "{p}");
+        }
+        for p in [r"C:\", r"C:\Windows.old\a", r"D:\Program Files.bak"] {
+            assert!(system_location(p).is_none(), "{p}");
+        }
     }
 
     #[test]
